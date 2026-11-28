@@ -40,7 +40,7 @@ async function controlla(f) {
 
 async function importa() {
   const { rows: fonti } = await db.query(`SELECT id, url_bandi, hash FROM fonti WHERE url_bandi ~ '^https?://' ORDER BY id`);
-  let ok = 0, ko = 0, cambiate = 0, i = 0;
+  let ok = 0, ko = 0, cambiate = 0, esterne = 0, i = 0;
   async function lavoratore() {
     while (i < fonti.length) {
       const f = fonti[i++];
@@ -52,12 +52,19 @@ async function importa() {
         await db.query(`UPDATE fonti SET hash=$2, monitor_at=now(), monitor_status='ok', changed_at = CASE WHEN $3 THEN now() ELSE changed_at END WHERE id=$1`, [f.id, r.hash, !!cambiata]);
       } else {
         ko++;
-        await db.query(`UPDATE fonti SET monitor_at=now(), monitor_status=$2 WHERE id=$1`, [f.id, r.stato.slice(0, 120)]);
+        // Se la fonte è letta dal lettore esterno negli ultimi 3 giorni, resta "ok": il server non la raggiunge ma è coperta.
+        const u = await db.query(`UPDATE fonti SET monitor_at=now(), monitor_status = CASE WHEN esterno_at > now() - interval '3 days' THEN 'ok' ELSE $2 END WHERE id=$1 RETURNING monitor_status`, [f.id, r.stato.slice(0, 120)]);
+        if (u.rows[0] && u.rows[0].monitor_status === 'ok') { ko--; esterne++; }
       }
     }
   }
   await Promise.all(Array.from({ length: PARALLELE }, lavoratore));
-  return { fonti_controllate: fonti.length, lette: ok, non_lette: ko, cambiate };
+  // Il lettore esterno si è fermato? Fonti che leggeva fino a pochi giorni fa e ora non più.
+  const { rows: ferme } = await db.query(`SELECT count(*)::int AS n FROM fonti WHERE esterno_at BETWEEN now() - interval '10 days' AND now() - interval '3 days'`);
+  if (ferme[0].n >= 20) {
+    try { await require('../alert').sendAlert('Lettore esterno delle fonti fermo', new Error(`${ferme[0].n} fonti non vengono più lette dal computer con connessione italiana da oltre 3 giorni. Controllare che il Mac sia acceso e che il job it.simonescaffidi.bussola-bandi-lettore sia attivo.`)); } catch (e) { console.error(e); }
+  }
+  return { fonti_controllate: fonti.length, lette: ok, lette_da_esterno: esterne, non_lette: ko, cambiate };
 }
 
 module.exports = { importa, impronta };

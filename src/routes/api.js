@@ -6,6 +6,7 @@ const { sendAlert } = require('../alert');
 const { upsertBando } = require('../bandi-store');
 const { notificaNuovi } = require('../notify');
 const { eseguiTutti } = require('../importers');
+const { impronta } = require('../importers/monitor');
 
 function requireApiKey(req, res, next) {
   const key = req.get('x-api-key');
@@ -101,6 +102,24 @@ router.post('/fonti', json, async (req, res) => {
     `INSERT INTO fonti (chiave, nome, gruppo, area, regione, url, url_bandi, feed, verificato, note) VALUES ($1,$2,$3,$4,$5,$6,$6,$7,true,$8) ON CONFLICT (chiave) DO NOTHING RETURNING id`,
     [chiave, f.nome, gruppi.includes(f.gruppo) ? f.gruppo : 'Altri enti erogatori', f.area || '', f.regione || '', f.url_bandi, f.feed || '', f.note || 'Aggiunta dall\'agente']);
   res.json({ ok: true, aggiunta: r.rowCount === 1 });
+});
+
+// Lettore esterno: un computer con connessione italiana legge le fonti che il server non raggiunge
+// (blocchi sui server esteri, pagine in JavaScript) e manda qui la pagina; l'impronta si calcola come per le altre.
+router.get('/fonti/esterne', async (req, res) => {
+  const { rows } = await db.query(`SELECT id, url_bandi FROM fonti WHERE url_bandi ~ '^https?://' AND (monitor_status <> 'ok' OR esterno_at IS NOT NULL) ORDER BY id`);
+  res.json(rows);
+});
+router.post('/fonti/esterne', express.json({ limit: '4mb' }), async (req, res) => {
+  const b = req.body || {};
+  const { rows } = await db.query(`SELECT id, url_bandi, hash FROM fonti WHERE id = $1`, [parseInt(b.id, 10) || 0]);
+  if (!rows.length) return res.status(404).json({ error: 'fonte non trovata' });
+  const f = rows[0];
+  const h = impronta(String(b.html || '').slice(0, 3000000), f.url_bandi);
+  if (!h) return res.json({ ok: true, letta: false });
+  const cambiata = !!(f.hash && f.hash !== h);
+  await db.query(`UPDATE fonti SET hash=$2, esterno_at=now(), monitor_at=now(), monitor_status='ok', changed_at = CASE WHEN $3 THEN now() ELSE changed_at END WHERE id=$1`, [f.id, h, cambiata]);
+  res.json({ ok: true, letta: true, cambiata });
 });
 
 // Correzione dell'indirizzo di una fonte (pagina bandi spostata) o delle sue note.
